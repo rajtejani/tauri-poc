@@ -18,6 +18,8 @@ import type {
   PrintReceiptArgs,
   PrintRasterArgs,
   SelftestPrintArgs,
+  SendPrinterTestArgs,
+  PrinterTestResult,
 } from './shared/types';
 
 export type DesktopAPI = {
@@ -34,6 +36,7 @@ export type DesktopAPI = {
   printReceipt: (args: PrintReceiptArgs) => Promise<void>;
   printRaster: (args: PrintRasterArgs) => Promise<void>;
   printSelftest: (args: SelftestPrintArgs) => Promise<void>;
+  sendPrinterTestPayload: (args: SendPrinterTestArgs) => Promise<PrinterTestResult>;
   onStatusChanged: (cb: () => void) => () => void;
   onLogEntry: (cb: (entry: LogEntry) => void) => () => void;
   onTaskUpdated: (cb: (data: { task: Task }) => void) => () => void;
@@ -46,4 +49,4 @@ declare global {
   }
 }
 
-export {};
+export { };

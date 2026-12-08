@@ -50,6 +50,7 @@ pub fn run() {
             };
 
             app.manage(runtime.clone());
+            app.manage(printers::PrinterLockRegistry::default());
 
             let runtime_for_server = runtime.clone();
             tauri::async_runtime::spawn(async move {
@@ -78,6 +79,7 @@ pub fn run() {
             commands::print_receipt,
             commands::print_raster,
             commands::print_selftest,
+            commands::send_printer_test_payload,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

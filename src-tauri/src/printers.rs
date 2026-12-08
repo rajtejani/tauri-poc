@@ -1,9 +1,13 @@
+use crate::logger::Logger;
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::process::Command;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use tokio::io::AsyncWriteExt;
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 use tokio::time::timeout;
 use tauri::AppHandle;
 use tauri::Manager;
@@ -38,6 +42,107 @@ pub struct UsbPrinterInfo {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PrintersConfigWrapper {
     pub printers: Vec<PrinterConfig>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrinterTestResult {
+    pub success: bool,
+    pub target: String,
+    pub connection_type: String,
+    pub mode: String,
+    pub byte_count: usize,
+    pub bytes_sent_hex: String,
+    pub duration_ms: u64,
+}
+
+const MAX_TEST_RAW_BYTES: usize = 65_536;
+const NETWORK_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const USB_IO_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Per-printer non-blocking concurrency guard so simultaneous test/print calls
+/// to the same physical target cannot interleave raw ESC/POS bytes.
+#[derive(Clone, Default)]
+pub struct PrinterLockRegistry {
+    locks: Arc<AsyncMutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
+}
+
+impl PrinterLockRegistry {
+    pub async fn try_acquire(&self, key: &str, label: &str) -> Result<OwnedMutexGuard<()>, String> {
+        let printer_mutex = {
+            let mut map = self.locks.lock().await;
+            map.entry(key.to_string())
+                .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+                .clone()
+        };
+
+        printer_mutex
+            .try_lock_owned()
+            .map_err(|_| format!("Printer '{label}' is busy with another operation. Wait for it to finish."))
+    }
+}
+
+enum PrinterTarget {
+    Network { addr: SocketAddr, display: String, lock_key: String },
+    Usb { name: String, lock_key: String },
+}
+
+impl PrinterTarget {
+    fn lock_key(&self) -> &str {
+        match self {
+            PrinterTarget::Network { lock_key, .. } => lock_key,
+            PrinterTarget::Usb { lock_key, .. } => lock_key,
+        }
+    }
+
+    fn display_target(&self) -> &str {
+        match self {
+            PrinterTarget::Network { display, .. } => display,
+            PrinterTarget::Usb { name, .. } => name,
+        }
+    }
+
+    fn connection_type(&self) -> &'static str {
+        match self {
+            PrinterTarget::Network { .. } => "network",
+            PrinterTarget::Usb { .. } => "usb",
+        }
+    }
+}
+
+fn resolve_printer_target(
+    connection_type: &str,
+    ip: Option<&str>,
+    port: Option<u16>,
+    printer_name: Option<&str>,
+) -> Result<PrinterTarget, String> {
+    if connection_type.eq_ignore_ascii_case("usb") {
+        let name = printer_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "USB printer name is required for printing".to_string())?
+            .to_string();
+        return Ok(PrinterTarget::Usb {
+            lock_key: format!("usb:{name}"),
+            name,
+        });
+    }
+
+    let ip = ip
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Printer IP is required for network printing".to_string())?;
+    let port = port.unwrap_or(9100);
+    let display = format!("{ip}:{port}");
+    let addr: SocketAddr = display
+        .parse()
+        .map_err(|e| format!("Invalid printer address '{display}': {e}"))?;
+
+    Ok(PrinterTarget::Network {
+        addr,
+        lock_key: format!("network:{display}"),
+        display,
+    })
 }
 
 /// Helper to scan local network for open port 9100 (Thermal Printers)
@@ -377,48 +482,177 @@ fn build_escpos_receipt_bytes(width: &str) -> Vec<u8> {
 
 /// Print receipt over LAN (raw TCP to port 9100) or USB (OS print queue / RAW).
 pub async fn print_escpos_receipt(
+    locks: &PrinterLockRegistry,
     width: &str,
     connection_type: &str,
     ip: Option<&str>,
     port: Option<u16>,
     printer_name: Option<&str>,
 ) -> Result<(), String> {
-    let buf = build_escpos_receipt_bytes(width);
-
-    if connection_type.eq_ignore_ascii_case("usb") {
-        let name = printer_name
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| "USB printer name is required for printing".to_string())?;
-        return send_raw_to_usb_printer(name, &buf).await;
-    }
-
-    let ip = ip
+    let target = resolve_printer_target(connection_type, ip, port, printer_name)?;
+    let label = printer_name
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| "Printer IP is required for network printing".to_string())?;
-    let port = port.unwrap_or(9100);
-    send_raw_to_network_printer(ip, port, &buf).await
+        .unwrap_or_else(|| target.display_target());
+    let _guard = locks.try_acquire(target.lock_key(), label).await?;
+
+    let buf = build_escpos_receipt_bytes(width);
+    send_raw_bytes(&target, &buf).await
 }
 
-async fn send_raw_to_network_printer(ip: &str, port: u16, buf: &[u8]) -> Result<(), String> {
-    let addr: SocketAddr = format!("{ip}:{port}")
-        .parse()
-        .map_err(|e| format!("Invalid printer address '{ip}:{port}': {e}"))?;
+fn format_hex_bytes(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
 
-    let mut stream = timeout(Duration::from_secs(5), TcpStream::connect(addr))
-        .await
-        .map_err(|_| format!("Connection to printer {ip}:{port} timed out"))?
-        .map_err(|e| format!("Failed to connect to printer: {e}"))?;
+fn build_test_payload_bytes(
+    raw_bytes: &[u8],
+    mode: &str,
+    prepend_init: bool,
+    width: &str,
+) -> Result<Vec<u8>, String> {
+    if mode == "receipt_only" {
+        return Ok(build_escpos_receipt_bytes(width));
+    }
 
-    stream
-        .write_all(buf)
+    if raw_bytes.is_empty() {
+        return Err("Test payload cannot be empty".to_string());
+    }
+    if raw_bytes.len() > MAX_TEST_RAW_BYTES {
+        return Err(format!(
+            "Test payload exceeds maximum allowed size ({MAX_TEST_RAW_BYTES} bytes)"
+        ));
+    }
+
+    let mut command_part = Vec::with_capacity(raw_bytes.len() + 2);
+    if prepend_init {
+        command_part.extend_from_slice(b"\x1b@");
+    }
+    command_part.extend_from_slice(raw_bytes);
+
+    match mode {
+        "raw_only" => Ok(command_part),
+        "before_receipt" => {
+            let mut receipt = build_escpos_receipt_bytes(width);
+            let mut combined = Vec::with_capacity(command_part.len() + receipt.len());
+            combined.extend_from_slice(&command_part);
+            combined.append(&mut receipt);
+            Ok(combined)
+        }
+        "after_receipt" => {
+            let mut combined = build_escpos_receipt_bytes(width);
+            combined.extend_from_slice(&command_part);
+            Ok(combined)
+        }
+        other => Err(format!("Unsupported test mode '{other}'")),
+    }
+}
+
+/// Send an explicit raw ESC/POS test payload (standalone or before/after a test receipt).
+/// Kept completely separate from normal `print_escpos_receipt`.
+pub async fn send_printer_test_payload(
+    locks: &PrinterLockRegistry,
+    logger: &Logger,
+    raw_bytes: Vec<u8>,
+    mode: &str,
+    prepend_init: bool,
+    width: &str,
+    connection_type: &str,
+    ip: Option<&str>,
+    port: Option<u16>,
+    printer_name: Option<&str>,
+    printer_label: Option<&str>,
+) -> Result<PrinterTestResult, String> {
+    let target = resolve_printer_target(connection_type, ip, port, printer_name)?;
+    let display_label = printer_label
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| printer_name.map(str::trim).filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| target.display_target());
+
+    let payload = build_test_payload_bytes(&raw_bytes, mode, prepend_init, width)?;
+    let _guard = locks.try_acquire(target.lock_key(), display_label).await?;
+
+    let raw_hex_preview = format_hex_bytes(&raw_bytes);
+    let bytes_sent_hex = format_hex_bytes(&payload);
+    let byte_count = payload.len();
+    let target_str = target.display_target().to_string();
+    let conn_str = target.connection_type().to_string();
+
+    let started = Instant::now();
+    let send_res = send_raw_bytes(&target, &payload).await;
+    let duration_ms = started.elapsed().as_millis() as u64;
+
+    match send_res {
+        Ok(()) => {
+            logger.success(
+                format!("Printer test sent ({conn_str})"),
+                Some(serde_json::json!({
+                    "printer": display_label,
+                    "target": target_str,
+                    "mode": mode,
+                    "rawHex": raw_hex_preview,
+                    "byteCount": byte_count,
+                    "durationMs": duration_ms,
+                })),
+            );
+            Ok(PrinterTestResult {
+                success: true,
+                target: target_str,
+                connection_type: conn_str,
+                mode: mode.to_string(),
+                byte_count,
+                bytes_sent_hex,
+                duration_ms,
+            })
+        }
+        Err(err) => {
+            logger.error(
+                format!("Printer test failed ({conn_str})"),
+                Some(serde_json::json!({
+                    "printer": display_label,
+                    "target": target_str,
+                    "mode": mode,
+                    "rawHex": raw_hex_preview,
+                    "durationMs": duration_ms,
+                    "error": err,
+                })),
+            );
+            Err(err)
+        }
+    }
+}
+
+async fn send_raw_bytes(target: &PrinterTarget, buf: &[u8]) -> Result<(), String> {
+    match target {
+        PrinterTarget::Usb { name, .. } => send_raw_to_usb_printer(name, buf).await,
+        PrinterTarget::Network { addr, display, .. } => {
+            send_raw_to_network_printer(*addr, display, buf).await
+        }
+    }
+}
+
+async fn send_raw_to_network_printer(
+    addr: SocketAddr,
+    display: &str,
+    buf: &[u8],
+) -> Result<(), String> {
+    let mut stream = timeout(NETWORK_IO_TIMEOUT, TcpStream::connect(addr))
         .await
+        .map_err(|_| format!("Connection to printer {display} timed out"))?
+        .map_err(|e| format!("Failed to connect to printer {display}: {e}"))?;
+
+    timeout(NETWORK_IO_TIMEOUT, stream.write_all(buf))
+        .await
+        .map_err(|_| format!("Sending bytes to printer {display} timed out"))?
         .map_err(|e| format!("Failed to send print bytes: {e}"))?;
 
-    stream
-        .flush()
+    timeout(NETWORK_IO_TIMEOUT, stream.flush())
         .await
+        .map_err(|_| format!("Flushing printer stream {display} timed out"))?
         .map_err(|e| format!("Failed to flush printer stream: {e}"))?;
 
     Ok(())
@@ -428,8 +662,10 @@ async fn send_raw_to_network_printer(ip: &str, port: u16, buf: &[u8]) -> Result<
 async fn send_raw_to_usb_printer(printer_name: &str, buf: &[u8]) -> Result<(), String> {
     let printer_name = printer_name.to_string();
     let buf = buf.to_vec();
-    tokio::task::spawn_blocking(move || send_raw_to_usb_printer_blocking(&printer_name, &buf))
+    let handle = tokio::task::spawn_blocking(move || send_raw_to_usb_printer_blocking(&printer_name, &buf));
+    timeout(USB_IO_TIMEOUT, handle)
         .await
+        .map_err(|_| "USB print operation timed out".to_string())?
         .map_err(|e| format!("USB print task failed: {e}"))?
 }
 
@@ -824,30 +1060,8 @@ pub fn build_selftest_bytes() -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
-async fn send_raw_escpos(
-    buf: &[u8],
-    connection_type: &str,
-    ip: Option<&str>,
-    port: Option<u16>,
-    printer_name: Option<&str>,
-) -> Result<(), String> {
-    if connection_type.eq_ignore_ascii_case("usb") {
-        let name = printer_name
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| "USB printer name is required for printing".to_string())?;
-        return send_raw_to_usb_printer(name, buf).await;
-    }
-
-    let ip = ip
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| "Printer IP is required for network printing".to_string())?;
-    let port = port.unwrap_or(9100);
-    send_raw_to_network_printer(ip, port, buf).await
-}
-
 pub async fn print_escpos_raster(
+    locks: &PrinterLockRegistry,
     payload: RasterPayload,
     mode: RasterCommand,
     connection_type: &str,
@@ -855,16 +1069,104 @@ pub async fn print_escpos_raster(
     port: Option<u16>,
     printer_name: Option<&str>,
 ) -> Result<(), String> {
+    let target = resolve_printer_target(connection_type, ip, port, printer_name)?;
+    let label = printer_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| target.display_target());
+    let _guard = locks.try_acquire(target.lock_key(), label).await?;
+
     let buf = build_raster_bytes(&payload, mode)?;
-    send_raw_escpos(&buf, connection_type, ip, port, printer_name).await
+    send_raw_bytes(&target, &buf).await
 }
 
 pub async fn print_selftest(
+    locks: &PrinterLockRegistry,
     connection_type: &str,
     ip: Option<&str>,
     port: Option<u16>,
     printer_name: Option<&str>,
 ) -> Result<(), String> {
+    let target = resolve_printer_target(connection_type, ip, port, printer_name)?;
+    let label = printer_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| target.display_target());
+    let _guard = locks.try_acquire(target.lock_key(), label).await?;
+
     let buf = build_selftest_bytes()?;
-    send_raw_escpos(&buf, connection_type, ip, port, printer_name).await
+    send_raw_bytes(&target, &buf).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_format_hex_bytes() {
+        assert_eq!(format_hex_bytes(&[0x1B, 0x42, 0x03, 0x01]), "1B 42 03 01");
+        assert_eq!(format_hex_bytes(&[0x07]), "07");
+    }
+
+    #[test]
+    fn test_build_test_payload_raw_only() {
+        let raw = vec![0x1B, 0x42, 0x03, 0x01];
+        let without_init = build_test_payload_bytes(&raw, "raw_only", false, "80mm").unwrap();
+        assert_eq!(without_init, vec![0x1B, 0x42, 0x03, 0x01]);
+
+        let with_init = build_test_payload_bytes(&raw, "raw_only", true, "80mm").unwrap();
+        assert_eq!(with_init, vec![0x1B, 0x40, 0x1B, 0x42, 0x03, 0x01]);
+    }
+
+    #[test]
+    fn test_build_test_payload_before_and_after_receipt() {
+        let raw = vec![0x1B, 0x42, 0x03, 0x01];
+        let receipt = build_escpos_receipt_bytes("80mm");
+
+        let before = build_test_payload_bytes(&raw, "before_receipt", false, "80mm").unwrap();
+        assert!(before.starts_with(&raw));
+        assert_eq!(before.len(), raw.len() + receipt.len());
+
+        let after = build_test_payload_bytes(&raw, "after_receipt", false, "80mm").unwrap();
+        assert!(after.ends_with(&raw));
+        assert_eq!(after.len(), raw.len() + receipt.len());
+    }
+
+    #[test]
+    fn test_build_test_payload_receipt_only_and_validation() {
+        let receipt = build_escpos_receipt_bytes("80mm");
+        let receipt_only = build_test_payload_bytes(&[], "receipt_only", false, "80mm").unwrap();
+        assert_eq!(receipt_only, receipt);
+
+        assert!(build_test_payload_bytes(&[], "raw_only", false, "80mm").is_err());
+        assert!(build_test_payload_bytes(&[0x07], "unknown", false, "80mm").is_err());
+    }
+
+    #[tokio::test]
+    async fn test_printer_lock_registry_prevents_concurrent_same_target() {
+        let registry = PrinterLockRegistry::default();
+        let guard1 = registry
+            .try_acquire("network:192.168.1.50:9100", "Kitchen")
+            .await
+            .expect("first acquire should succeed");
+
+        let err = registry
+            .try_acquire("network:192.168.1.50:9100", "Kitchen")
+            .await
+            .expect_err("concurrent acquire for same printer should fail");
+        assert!(err.contains("busy"));
+
+        let guard2 = registry
+            .try_acquire("network:192.168.1.51:9100", "Bar")
+            .await
+            .expect("different printer should acquire independently");
+        drop(guard2);
+        drop(guard1);
+
+        let guard3 = registry
+            .try_acquire("network:192.168.1.50:9100", "Kitchen")
+            .await
+            .expect("re-acquire after release should succeed");
+        drop(guard3);
+    }
 }

@@ -16,6 +16,8 @@ import type {
   PrintReceiptArgs,
   PrintRasterArgs,
   SelftestPrintArgs,
+  SendPrinterTestArgs,
+  PrinterTestResult,
 } from '../../shared/types';
 import { UI_TASK_PAGE_SIZE } from '../../shared/types';
 import { generateId, nowISO, createLogEntry } from '../../shared/utils';
@@ -217,7 +219,7 @@ export const browserMockAPI = {
 
   printRaster: async (args: PrintRasterArgs): Promise<void> => {
     pushLog(
-      createLogEntry('success', `Raster print (${args.connectionType ?? 'network'})`, {
+      createLogEntry('success', `Raster printed (${args.connectionType ?? 'network'})`, {
         mode: args.mode ?? 'gsv0',
         widthDots: args.widthDots,
         height: args.height,
@@ -237,6 +239,38 @@ export const browserMockAPI = {
     );
   },
 
+  sendPrinterTestPayload: async (args: SendPrinterTestArgs): Promise<PrinterTestResult> => {
+    const conn = args.connectionType ?? 'network';
+    const target = conn === 'usb' ? (args.name || 'USB') : `${args.ip || '127.0.0.1'}:${args.port ?? 9100}`;
+    const fullBytes =
+      args.mode === 'receipt_only'
+        ? [0x1b, 0x40]
+        : args.prependInit
+          ? [0x1b, 0x40, ...args.rawBytes]
+          : [...args.rawBytes];
+    const hex =
+      args.mode === 'receipt_only'
+        ? '1B 40 ... (mock test receipt)'
+        : fullBytes.map((b) => b.toString(16).toUpperCase().padStart(2, '0')).join(' ');
+    pushLog(
+      createLogEntry('success', `Printer test sent (${conn})`, {
+        printer: args.printerLabel || args.name || target,
+        mode: args.mode,
+        rawHex: hex,
+        byteCount: fullBytes.length,
+      }),
+    );
+    return {
+      success: true,
+      target,
+      connectionType: conn,
+      mode: args.mode,
+      byteCount: fullBytes.length,
+      bytesSentHex: hex,
+      durationMs: 12,
+    };
+  },
+
   onLogEntry: (cb: (entry: LogEntry) => void) => {
     logListeners.push(cb);
     return () => {
@@ -245,6 +279,6 @@ export const browserMockAPI = {
     };
   },
 
-  onTaskUpdated: (_cb: (data: { task: Task }) => void) => () => {},
-  onDeviceChanged: (_cb: () => void) => () => {},
+  onTaskUpdated: (_cb: (data: { task: Task }) => void) => () => { },
+  onDeviceChanged: (_cb: () => void) => () => { },
 };

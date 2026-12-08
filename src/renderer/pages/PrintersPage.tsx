@@ -11,13 +11,17 @@ import {
   AlertCircle,
   HelpCircle,
   Play,
+  Terminal,
 } from 'lucide-react';
 import type { PrinterConfig, UsbPrinterInfo } from '../../shared/types';
 import { useAppStore } from '../store/appStore';
+import { PrinterTestingPanel } from '../components/printers/PrinterTestingPanel';
+import { browserMockAPI } from '../lib/browserMock';
+import { cn } from '../lib/utils';
 
-// Access window.electronAPI safely
+// Access window.electronAPI safely, falling back to browserMockAPI outside Tauri
 const getApi = () => {
-  return window.electronAPI || (window as any).electronAPI;
+  return window.electronAPI ?? (browserMockAPI as unknown as NonNullable<typeof window.electronAPI>);
 };
 
 export function PrintersPage() {
@@ -30,6 +34,8 @@ export function PrintersPage() {
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
   const [printingKey, setPrintingKey] = useState<string | null>(null);
+  const [activeTab, setActiveTab] = useState<'setup' | 'testing'>('setup');
+  const [selectedTestPrinterIndex, setSelectedTestPrinterIndex] = useState(0);
   
   const { addLogEntry, serverIp } = useAppStore();
 
@@ -183,7 +189,15 @@ export function PrintersPage() {
   const handleRemovePrinter = (index: number) => {
     const updated = printers.filter((_, i) => i !== index);
     setPrinters(updated);
+    setSelectedTestPrinterIndex((prev) =>
+      updated.length === 0 ? 0 : Math.min(prev, updated.length - 1)
+    );
     savePrintersConfig(updated);
+  };
+
+  const handleOpenTestingForPrinter = (index: number) => {
+    setSelectedTestPrinterIndex(index);
+    setActiveTab('testing');
   };
 
   const handleUpdateField = (index: number, field: keyof PrinterConfig, value: any) => {
@@ -259,6 +273,46 @@ export function PrintersPage() {
             )}
           </div>
         </div>
+
+        {/* Sub-navigation Tabs */}
+        <div className="inline-flex rounded-xl border border-slate-200 bg-surface-muted/70 p-1">
+          <button
+            type="button"
+            onClick={() => setActiveTab('setup')}
+            className={cn(
+              'flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold transition-all',
+              activeTab === 'setup'
+                ? 'bg-surface-card text-primary shadow-sm border border-slate-200/80'
+                : 'text-slate-600 hover:text-slate-900'
+            )}
+          >
+            <Printer className="h-3.5 w-3.5" />
+            Printers &amp; Discovery
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('testing')}
+            className={cn(
+              'flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold transition-all',
+              activeTab === 'testing'
+                ? 'bg-surface-card text-primary shadow-sm border border-slate-200/80'
+                : 'text-slate-600 hover:text-slate-900'
+            )}
+          >
+            <Terminal className="h-3.5 w-3.5" />
+            Testing Lab
+          </button>
+        </div>
+
+        {activeTab === 'testing' ? (
+          <PrinterTestingPanel
+            printers={printers}
+            selectedPrinterIndex={Math.min(selectedTestPrinterIndex, Math.max(0, printers.length - 1))}
+            onSelectPrinter={setSelectedTestPrinterIndex}
+            onGoToSetup={() => setActiveTab('setup')}
+          />
+        ) : (
+        <>
 
         {/* USB Scanner Card */}
         <div className="rounded-xl border border-slate-200 bg-surface-card p-6 space-y-4 shadow-sm">
@@ -543,6 +597,16 @@ export function PrintersPage() {
                     {/* Actions */}
                     <div className="flex items-center gap-2 shrink-0 w-full md:w-auto justify-end pt-2 md:pt-0">
                       <button
+                        type="button"
+                        onClick={() => handleOpenTestingForPrinter(index)}
+                        className="flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold rounded bg-surface-muted text-slate-700 hover:text-primary hover:bg-primary-light/70 transition-all border border-slate-200 hover:border-primary/30"
+                        title="Open in raw ESC/POS Testing Lab"
+                      >
+                        <Terminal className="h-3 w-3" />
+                        Test Lab
+                      </button>
+
+                      <button
                         onClick={() => handleTestPrint(printer, index)}
                         disabled={printingKey !== null}
                         className="flex items-center gap-1 px-3 py-1.5 text-xs font-semibold rounded bg-primary-light text-primary hover:bg-primary/15 disabled:opacity-50 transition-all border border-primary/25"
@@ -604,6 +668,8 @@ export function PrintersPage() {
             </div>
           </div>
         </div>
+        </>
+        )}
 
       </div>
     </div>

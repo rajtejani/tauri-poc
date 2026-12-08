@@ -18,6 +18,8 @@ import type {
   PrintReceiptArgs,
   PrintRasterArgs,
   SelftestPrintArgs,
+  SendPrinterTestArgs,
+  PrinterTestResult,
 } from '../../shared/types';
 
 type DesktopAPI = {
@@ -38,6 +40,7 @@ type DesktopAPI = {
   printReceipt: (args: PrintReceiptArgs) => Promise<void>;
   printRaster: (args: PrintRasterArgs) => Promise<void>;
   printSelftest: (args: SelftestPrintArgs) => Promise<void>;
+  sendPrinterTestPayload: (args: SendPrinterTestArgs) => Promise<PrinterTestResult>;
 };
 
 function subscribe<T>(event: string, cb: (payload: T) => void): () => void {
@@ -59,6 +62,10 @@ function subscribe<T>(event: string, cb: (payload: T) => void): () => void {
 }
 
 export function installTauriBridge(): void {
+  if (typeof window === 'undefined' || !('__TAURI_INTERNALS__' in window)) {
+    return;
+  }
+
   const api: DesktopAPI = {
     getAppStatus: () => invoke<AppStatus>('get_app_status'),
     getTasks: (query) => invoke('get_tasks', { query: query ?? null }),
@@ -95,6 +102,18 @@ export function installTauriBridge(): void {
         ip: args.ip ?? null,
         port: args.port ?? null,
         name: args.name ?? null,
+      }),
+    sendPrinterTestPayload: (args: SendPrinterTestArgs) =>
+      invoke<PrinterTestResult>('send_printer_test_payload', {
+        rawBytes: args.rawBytes,
+        mode: args.mode,
+        prependInit: args.prependInit ?? false,
+        width: args.width,
+        connectionType: args.connectionType ?? 'network',
+        ip: args.ip ?? null,
+        port: args.port ?? null,
+        name: args.name ?? null,
+        printerLabel: args.printerLabel ?? null,
       }),
     onStatusChanged: (cb) => subscribe<null>('status:changed', () => cb()),
     onLogEntry: (cb) => subscribe<LogEntry>('log:entry', cb),

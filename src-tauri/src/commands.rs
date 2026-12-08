@@ -190,6 +190,7 @@ pub fn save_printers_config(
 
 #[tauri::command(rename_all = "camelCase")]
 pub async fn print_receipt(
+    locks: State<'_, crate::printers::PrinterLockRegistry>,
     width: String,
     connection_type: Option<String>,
     ip: Option<String>,
@@ -198,6 +199,7 @@ pub async fn print_receipt(
 ) -> Result<(), String> {
     let connection = connection_type.unwrap_or_else(|| "network".to_string());
     crate::printers::print_escpos_receipt(
+        &locks,
         &width,
         &connection,
         ip.as_deref(),
@@ -209,6 +211,7 @@ pub async fn print_receipt(
 
 #[tauri::command(rename_all = "camelCase")]
 pub async fn print_raster(
+    locks: State<'_, crate::printers::PrinterLockRegistry>,
     width_dots: u32,
     height: u32,
     rows: Vec<u8>,
@@ -226,6 +229,7 @@ pub async fn print_raster(
         rows,
     };
     crate::printers::print_escpos_raster(
+        &locks,
         payload,
         raster_mode,
         &connection,
@@ -238,6 +242,7 @@ pub async fn print_raster(
 
 #[tauri::command(rename_all = "camelCase")]
 pub async fn print_selftest(
+    locks: State<'_, crate::printers::PrinterLockRegistry>,
     connection_type: Option<String>,
     ip: Option<String>,
     port: Option<u16>,
@@ -245,10 +250,42 @@ pub async fn print_selftest(
 ) -> Result<(), String> {
     let connection = connection_type.unwrap_or_else(|| "network".to_string());
     crate::printers::print_selftest(
+        &locks,
         &connection,
         ip.as_deref(),
         port,
         name.as_deref(),
+    )
+    .await
+}
+
+#[tauri::command(rename_all = "camelCase")]
+pub async fn send_printer_test_payload(
+    runtime: State<'_, ServerRuntime>,
+    locks: State<'_, crate::printers::PrinterLockRegistry>,
+    raw_bytes: Vec<u8>,
+    mode: String,
+    prepend_init: Option<bool>,
+    width: String,
+    connection_type: Option<String>,
+    ip: Option<String>,
+    port: Option<u16>,
+    name: Option<String>,
+    printer_label: Option<String>,
+) -> Result<crate::printers::PrinterTestResult, String> {
+    let connection = connection_type.unwrap_or_else(|| "network".to_string());
+    crate::printers::send_printer_test_payload(
+        &locks,
+        &runtime.logger,
+        raw_bytes,
+        &mode,
+        prepend_init.unwrap_or(false),
+        &width,
+        &connection,
+        ip.as_deref(),
+        port,
+        name.as_deref(),
+        printer_label.as_deref(),
     )
     .await
 }

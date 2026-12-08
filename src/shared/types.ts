@@ -265,3 +265,68 @@ export const PAPER_WIDTH_DOTS: Record<PrinterConfig['width'], number> = {
   '110mm': 832,
 };
 
+export type PrinterTestMode =
+  | 'raw_only'
+  | 'before_receipt'
+  | 'after_receipt'
+  | 'receipt_only';
+
+export interface SendPrinterTestArgs {
+  /** Raw ESC/POS bytes (0-255 each) to transmit. */
+  rawBytes: number[];
+  mode: PrinterTestMode;
+  prependInit?: boolean;
+  width: string;
+  connectionType?: 'network' | 'usb';
+  ip?: string;
+  port?: number;
+  /** OS printer queue name — required for USB printing. */
+  name?: string;
+  printerLabel?: string;
+}
+
+export type BeepCommandType =
+  | 'esc_b'
+  | 'esc_paren_a'
+  | 'esc_c'
+  | 'bel'
+  | 'custom_raw';
+
+export type PrinterBrandProfileId =
+  | 'generic'
+  | 'posiflow'
+  | 'xprinter'
+  | 'epson'
+  | 'rongta'
+  | 'custom';
+
+export type TestObservation =
+  | 'Short Beep — Working'
+  | 'Long Beep — 10–12 Seconds'
+  | 'No Sound'
+  | 'Multiple Unexpected Beeps'
+  | 'LED Working'
+  | 'LED Not Working'
+  | 'Garbage Printed'
+  | 'Printer Unresponsive'
+  | 'Command Ignored'
+  | 'Other';
+
+export type CompatibilityStatus =
+  | 'Working'
+  | 'Failed'
+  | 'Unsupported'
+  | 'Unverified'
+  | 'Pending';
+
+export interface PrinterTestResult {
+  success: boolean;
+  target: string;
+  connectionType: 'network' | 'usb';
+  mode: PrinterTestMode;
+  byteCount: number;
+  /** Exact transmitted payload in space-separated uppercase hex. */
+  bytesSentHex: string;
+  durationMs: number;
+}
+
