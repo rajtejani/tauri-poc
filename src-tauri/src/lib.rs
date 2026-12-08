@@ -3,6 +3,7 @@ mod conflict;
 mod db;
 mod logger;
 mod models;
+mod outbox;
 mod printers;
 mod server;
 
@@ -12,6 +13,7 @@ use parking_lot::Mutex;
 use socketioxide::SocketIo;
 use std::sync::Arc;
 use tauri::{Emitter, Manager};
+use tokio::sync::Notify;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -36,6 +38,7 @@ pub fn run() {
 
             let (layer, io) = SocketIo::new_layer();
             let status = Arc::new(Mutex::new(ServerFlags::default()));
+            let outbox_notify = Arc::new(Notify::new());
 
             let runtime = ServerRuntime {
                 db,
@@ -43,6 +46,7 @@ pub fn run() {
                 app: app.handle().clone(),
                 io,
                 status,
+                outbox_notify: outbox_notify.clone(),
             };
 
             app.manage(runtime.clone());
@@ -50,6 +54,11 @@ pub fn run() {
             let runtime_for_server = runtime.clone();
             tauri::async_runtime::spawn(async move {
                 start_server(runtime_for_server, layer).await;
+            });
+
+            let runtime_for_outbox = runtime.clone();
+            tauri::async_runtime::spawn(async move {
+                outbox::run_outbox_worker(runtime_for_outbox, outbox_notify).await;
             });
 
             logger.success("Main window ready", None);

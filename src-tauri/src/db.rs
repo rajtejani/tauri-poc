@@ -20,6 +20,7 @@ pub fn open_database(app_data_dir: &Path, logger: &Logger) -> Result<(DbHandle, 
 
     create_tables(&conn)?;
     ensure_task_indexes(&conn)?;
+    recover_stuck_outbox(&conn)?;
     purge_load_test_seed_data(&conn, logger)?;
 
     logger.info(
@@ -53,6 +54,28 @@ fn create_tables(conn: &Connection) -> Result<(), String> {
           deleted_at  TEXT,
           is_synced   INTEGER NOT NULL DEFAULT 0
         );
+
+        CREATE TABLE IF NOT EXISTS sync_outbox (
+          id              TEXT PRIMARY KEY,
+          operation_id    TEXT NOT NULL UNIQUE,
+          event           TEXT NOT NULL,
+          entity_id       TEXT NOT NULL,
+          payload         TEXT NOT NULL,
+          status          TEXT NOT NULL DEFAULT 'pending',
+          attempts        INTEGER NOT NULL DEFAULT 0,
+          created_at      TEXT NOT NULL,
+          last_attempt_at TEXT,
+          last_error      TEXT,
+          next_attempt_at TEXT
+        );
+
+        CREATE TABLE IF NOT EXISTS applied_operations (
+          operation_id TEXT PRIMARY KEY,
+          device_id    TEXT NOT NULL,
+          task_id      TEXT NOT NULL,
+          ack_json     TEXT NOT NULL,
+          applied_at   TEXT NOT NULL
+        );
         "#,
     )
     .map_err(|e| e.to_string())
@@ -65,9 +88,22 @@ fn ensure_task_indexes(conn: &Connection) -> Result<(), String> {
           ON tasks(deleted_at, updated_at DESC, id DESC);
         CREATE INDEX IF NOT EXISTS idx_tasks_sync
           ON tasks(updated_at ASC, id ASC);
+        CREATE INDEX IF NOT EXISTS idx_sync_outbox_drain
+          ON sync_outbox(status, next_attempt_at, created_at);
+        CREATE INDEX IF NOT EXISTS idx_applied_operations_task
+          ON applied_operations(task_id);
         "#,
     )
     .map_err(|e| e.to_string())
+}
+
+fn recover_stuck_outbox(conn: &Connection) -> Result<(), String> {
+    conn.execute(
+        "UPDATE sync_outbox SET status = 'pending' WHERE status = 'sending'",
+        [],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 fn purge_load_test_seed_data(conn: &Connection, logger: &Logger) -> Result<(), String> {
@@ -255,6 +291,7 @@ fn replace_task(conn: &Connection, task: &Task, synced: bool) -> Result<(), Stri
     Ok(())
 }
 
+#[allow(dead_code)]
 pub fn upsert_task_from_remote(
     db: &DbHandle,
     incoming: Task,
@@ -296,6 +333,74 @@ pub fn upsert_task_from_remote(
     })
 }
 
+fn enqueue_outbox_conn(
+    conn: &Connection,
+    event: &str,
+    entity_id: &str,
+    task: &Task,
+) -> Result<String, String> {
+    let id = Uuid::new_v4().to_string();
+    let operation_id = Uuid::new_v4().to_string();
+    let payload = serde_json::to_string(task).map_err(|e| e.to_string())?;
+    let created_at = now_iso();
+    conn.execute(
+        r#"
+        INSERT INTO sync_outbox (
+          id, operation_id, event, entity_id, payload, status, attempts,
+          created_at, last_attempt_at, last_error, next_attempt_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, 'pending', 0, ?6, NULL, NULL, NULL)
+        "#,
+        params![id, operation_id, event, entity_id, payload, created_at],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(id)
+}
+
+/// Collapse pending outbox rows for the same entity so only the latest
+/// broadcast payload remains (mirrors RN sync_queue collapse).
+fn collapse_outbox_for_entity(conn: &Connection, entity_id: &str, event: &str, task: &Task) -> Result<(), String> {
+    let existing: Option<(String, String)> = conn
+        .query_row(
+            r#"
+            SELECT id, event FROM sync_outbox
+            WHERE entity_id = ?1 AND status IN ('pending', 'failed')
+            ORDER BY created_at ASC LIMIT 1
+            "#,
+            params![entity_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+
+    if let Some((id, prev_event)) = existing {
+        let final_event = if prev_event == "task:created" && event == "task:updated" {
+            "task:created"
+        } else {
+            event
+        };
+        if prev_event == "task:created" && event == "task:deleted" {
+            conn.execute("DELETE FROM sync_outbox WHERE id = ?1", params![id])
+                .map_err(|e| e.to_string())?;
+            return Ok(());
+        }
+        let payload = serde_json::to_string(task).map_err(|e| e.to_string())?;
+        conn.execute(
+            r#"
+            UPDATE sync_outbox
+            SET event = ?2, payload = ?3, status = 'pending', attempts = 0,
+                last_error = NULL, next_attempt_at = NULL
+            WHERE id = ?1
+            "#,
+            params![id, final_event, payload],
+        )
+        .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+
+    enqueue_outbox_conn(conn, event, entity_id, task)?;
+    Ok(())
+}
+
 pub fn create_task(
     db: &DbHandle,
     title: String,
@@ -315,8 +420,11 @@ pub fn create_task(
         deleted_at: None,
     };
     {
-        let conn = db.lock();
-        insert_task(&conn, &task, false)?;
+        let mut conn = db.lock();
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        insert_task(&tx, &task, false)?;
+        collapse_outbox_for_entity(&tx, &task.id, "task:created", &task)?;
+        tx.commit().map_err(|e| e.to_string())?;
     }
     logger.info(
         "DB write: create task",
@@ -333,7 +441,7 @@ pub fn update_task(
     completed: Option<bool>,
     logger: &Logger,
 ) -> Result<Option<Task>, String> {
-    let conn = db.lock();
+    let mut conn = db.lock();
     let existing = match get_task_by_id(&conn, id)? {
         Some(t) if t.deleted_at.is_none() => t,
         _ => return Ok(None),
@@ -354,7 +462,10 @@ pub fn update_task(
         device_id: DESKTOP_DEVICE_ID.to_string(),
         deleted_at: None,
     };
-    replace_task(&conn, &task, false)?;
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    replace_task(&tx, &task, false)?;
+    collapse_outbox_for_entity(&tx, &task.id, "task:updated", &task)?;
+    tx.commit().map_err(|e| e.to_string())?;
     logger.info(
         "DB write: update task",
         Some(serde_json::json!({ "id": id, "title": task.title, "device_id": task.device_id })),
@@ -363,7 +474,7 @@ pub fn update_task(
 }
 
 pub fn delete_task(db: &DbHandle, id: &str, logger: &Logger) -> Result<Option<Task>, String> {
-    let conn = db.lock();
+    let mut conn = db.lock();
     let existing = match get_task_by_id(&conn, id)? {
         Some(t) if t.deleted_at.is_none() => t,
         _ => return Ok(None),
@@ -376,7 +487,10 @@ pub fn delete_task(db: &DbHandle, id: &str, logger: &Logger) -> Result<Option<Ta
         deleted_at: Some(now),
         ..existing
     };
-    replace_task(&conn, &task, false)?;
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    replace_task(&tx, &task, false)?;
+    collapse_outbox_for_entity(&tx, &task.id, "task:deleted", &task)?;
+    tx.commit().map_err(|e| e.to_string())?;
     logger.info(
         "DB write: tombstone task",
         Some(serde_json::json!({ "id": id })),
@@ -575,16 +689,246 @@ pub fn get_tasks_for_sync_page(
 pub fn get_pending_sync_count(db: &DbHandle) -> Result<i64, String> {
     let conn = db.lock();
     conn.query_row(
-        "SELECT COUNT(*) FROM tasks WHERE is_synced = 0 AND deleted_at IS NULL",
+        "SELECT COUNT(*) FROM sync_outbox WHERE status IN ('pending', 'sending', 'failed')",
         [],
         |row| row.get(0),
     )
     .map_err(|e| e.to_string())
 }
 
+#[allow(dead_code)]
 pub fn mark_task_synced(db: &DbHandle, id: &str) -> Result<(), String> {
     let conn = db.lock();
     conn.execute("UPDATE tasks SET is_synced = 1 WHERE id = ?1", params![id])
         .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+pub fn get_connected_device_count(db: &DbHandle) -> Result<i64, String> {
+    let conn = db.lock();
+    conn.query_row(
+        "SELECT COUNT(*) FROM devices WHERE connected = 1",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(|e| e.to_string())
+}
+
+fn map_outbox(row: &rusqlite::Row<'_>) -> rusqlite::Result<SyncOutboxItem> {
+    Ok(SyncOutboxItem {
+        id: row.get(0)?,
+        operation_id: row.get(1)?,
+        event: row.get(2)?,
+        entity_id: row.get(3)?,
+        payload: row.get(4)?,
+        status: row.get(5)?,
+        attempts: row.get(6)?,
+        created_at: row.get(7)?,
+        last_attempt_at: row.get(8)?,
+        last_error: row.get(9)?,
+        next_attempt_at: row.get(10)?,
+    })
+}
+
+/// Claim the next due outbox row (pending/failed, under max attempts).
+pub fn claim_next_outbox_item(db: &DbHandle) -> Result<Option<SyncOutboxItem>, String> {
+    let mut conn = db.lock();
+    let now = now_iso();
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+
+    let item = tx
+        .query_row(
+            r#"
+            SELECT id, operation_id, event, entity_id, payload, status, attempts,
+                   created_at, last_attempt_at, last_error, next_attempt_at
+            FROM sync_outbox
+            WHERE status IN ('pending', 'failed')
+              AND attempts < ?1
+              AND (next_attempt_at IS NULL OR next_attempt_at <= ?2)
+            ORDER BY created_at ASC
+            LIMIT 1
+            "#,
+            params![OUTBOX_MAX_ATTEMPTS, now],
+            map_outbox,
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+
+    let Some(item) = item else {
+        tx.commit().map_err(|e| e.to_string())?;
+        return Ok(None);
+    };
+
+    tx.execute(
+        "UPDATE sync_outbox SET status = 'sending', last_attempt_at = ?2 WHERE id = ?1",
+        params![item.id, now],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(Some(item))
+}
+
+pub fn complete_outbox_item(db: &DbHandle, item_id: &str, entity_id: &str) -> Result<(), String> {
+    let mut conn = db.lock();
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    tx.execute("DELETE FROM sync_outbox WHERE id = ?1", params![item_id])
+        .map_err(|e| e.to_string())?;
+    tx.execute(
+        "UPDATE tasks SET is_synced = 1 WHERE id = ?1",
+        params![entity_id],
+    )
+    .map_err(|e| e.to_string())?;
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn fail_outbox_item(db: &DbHandle, item_id: &str, error: &str) -> Result<(), String> {
+    let conn = db.lock();
+    let now = now_iso();
+    let attempts: i64 = conn
+        .query_row(
+            "SELECT attempts FROM sync_outbox WHERE id = ?1",
+            params![item_id],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    let next_attempts = attempts + 1;
+    let backoff_secs = (1i64 << next_attempts.min(6)).min(60);
+    let next_at = (chrono::Utc::now() + chrono::Duration::seconds(backoff_secs))
+        .to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+
+    conn.execute(
+        r#"
+        UPDATE sync_outbox
+        SET status = 'failed', attempts = ?2, last_error = ?3,
+            last_attempt_at = ?4, next_attempt_at = ?5
+        WHERE id = ?1
+        "#,
+        params![item_id, next_attempts, error, now, next_at],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn release_outbox_item_no_clients(db: &DbHandle, item_id: &str) -> Result<(), String> {
+    let conn = db.lock();
+    conn.execute(
+        "UPDATE sync_outbox SET status = 'pending' WHERE id = ?1 AND status = 'sending'",
+        params![item_id],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn get_applied_operation_ack(
+    db: &DbHandle,
+    operation_id: &str,
+) -> Result<Option<MutationAck>, String> {
+    let conn = db.lock();
+    let ack_json: Option<String> = conn
+        .query_row(
+            "SELECT ack_json FROM applied_operations WHERE operation_id = ?1",
+            params![operation_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    match ack_json {
+        Some(json) => {
+            let ack: MutationAck = serde_json::from_str(&json).map_err(|e| e.to_string())?;
+            Ok(Some(ack))
+        }
+        None => Ok(None),
+    }
+}
+
+/// Apply a remote mutation with operationId idempotency and enqueue a broadcast outbox row.
+pub fn apply_remote_mutation(
+    db: &DbHandle,
+    payload: &TaskMutationPayload,
+    broadcast_event: &str,
+    logger: &Logger,
+) -> Result<MutationAck, String> {
+    if let Some(existing_ack) = get_applied_operation_ack(db, &payload.operation_id)? {
+        return Ok(existing_ack);
+    }
+
+    let mut conn = db.lock();
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+
+    // Re-check inside the transaction for race safety.
+    let existing_ack_json: Option<String> = tx
+        .query_row(
+            "SELECT ack_json FROM applied_operations WHERE operation_id = ?1",
+            params![payload.operation_id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    if let Some(json) = existing_ack_json {
+        let ack: MutationAck = serde_json::from_str(&json).map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        return Ok(ack);
+    }
+
+    let existing = get_task_by_id(&tx, &payload.task.id)?;
+    let (result_task, applied, conflict) = if existing.is_none() {
+        insert_task(&tx, &payload.task, true)?;
+        (payload.task.clone(), true, false)
+    } else {
+        let local = existing.unwrap();
+        if resolve_conflict(&local, &payload.task) == ConflictWinner::Remote {
+            replace_task(&tx, &payload.task, true)?;
+            (payload.task.clone(), true, false)
+        } else {
+            (local, false, true)
+        }
+    };
+
+    let ack = MutationAck {
+        operation_id: payload.operation_id.clone(),
+        success: true,
+        conflict: if conflict { Some(true) } else { None },
+        resolved_task: if conflict {
+            Some(result_task.clone())
+        } else {
+            None
+        },
+        error: None,
+    };
+    let ack_json = serde_json::to_string(&ack).map_err(|e| e.to_string())?;
+    tx.execute(
+        r#"
+        INSERT INTO applied_operations (operation_id, device_id, task_id, ack_json, applied_at)
+        VALUES (?1, ?2, ?3, ?4, ?5)
+        "#,
+        params![
+            payload.operation_id,
+            payload.device_id,
+            result_task.id,
+            ack_json,
+            now_iso()
+        ],
+    )
+    .map_err(|e| e.to_string())?;
+
+    if applied {
+        collapse_outbox_for_entity(&tx, &result_task.id, broadcast_event, &result_task)?;
+        logger.info(
+            "DB write: apply remote mutation + outbox",
+            Some(serde_json::json!({
+                "id": result_task.id,
+                "operationId": payload.operation_id,
+                "event": broadcast_event,
+            })),
+        );
+    } else if conflict {
+        logger.info(
+            "Task mutation conflict — host version kept",
+            Some(serde_json::json!({ "id": payload.task.id })),
+        );
+    }
+
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(ack)
 }

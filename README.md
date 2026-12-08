@@ -302,6 +302,7 @@ POC-desktop-tauri/
         ├── db.rs                 # SQLite database layer (schema, queries, migrations)
         ├── models.rs             # Rust data models / Serde structs
         ├── server.rs             # Axum HTTP + Socket.IO LAN sync server
+        ├── outbox.rs             # Durable sync_outbox drain worker
         ├── conflict.rs           # LWW conflict resolution (Rust side)
         ├── logger.rs             # Structured event logger
         └── printers.rs           # Thermal printer discovery & management
@@ -320,7 +321,7 @@ POC-desktop-tauri/
 │  │  (WKWebView/WebView2)│◄─►│   (Native Process)  │ │
 │  │                     │IPC│                     │ │
 │  │  • React + TS       │   │  • SQLite (rusqlite) │ │
-│  │  • Zustand store    │   │  • Tauri commands    │ │
+│  │  • Zustand store    │   │  • sync_outbox queue │ │
 │  │  • React Router     │   │  • Axum HTTP server  │ │
 │  │  • Tailwind CSS     │   │  • Socket.IO server  │ │
 │  │  • tauriBridge.ts   │   │  • Printer mgmt      │ │
@@ -431,7 +432,21 @@ When started, the embedded Axum server listens on **port 4000** and exposes:
 
 ### Conflict Resolution
 
-Tasks use **Last-Write-Wins (LWW)** based on `updatedAt` timestamps. If two updates arrive with the same timestamp, the lexicographically greater `id` wins. The host's version is preserved on conflict.
+Tasks use **Last-Write-Wins (LWW)**:
+
+1. Higher `version` wins
+2. If versions tie, newer `updatedAt` wins
+3. If that still ties, lexicographically greater `deviceId` wins
+
+The host's winning revision is returned in the mutation ACK when a conflict occurs.
+
+### Durable sync outbox
+
+Socket broadcasts are **not** fire-and-forget. Desktop CRUD and applied mobile mutations write the task row and a `sync_outbox` row in the same SQLite transaction. An outbox worker emits when at least one client is connected, then deletes the outbox row. If the socket is down or the app crashes mid-send, rows stay durable (`sending` → `pending` on restart) and drain on the next `device:register` / reconnect.
+
+Inbound mutations store `operationId` in `applied_operations` so client retries are idempotent. Dashboard `pendingSyncCount` reflects undelivered outbox rows.
+
+Companion mobile client: [`../Offline-First-Assets`](../Offline-First-Assets) (`task-sync-mobile`, Settings → IP + port **4000**).
 
 ---
 
