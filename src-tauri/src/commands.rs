@@ -1,9 +1,6 @@
 use crate::db;
 use crate::models::*;
-use crate::server::{
-    broadcast_task_created, broadcast_task_deleted, broadcast_task_updated, local_ip_address,
-    ServerRuntime,
-};
+use crate::server::{enqueue_task_broadcast, local_ip_address, ServerRuntime};
 use tauri::State;
 
 #[tauri::command]
@@ -69,7 +66,7 @@ pub fn create_task(
         &runtime.logger,
     ) {
         Ok(task) => {
-            broadcast_task_created(&runtime, &task);
+            enqueue_task_broadcast(&runtime, &task);
             Ok(serde_json::json!({ "task": task }))
         }
         Err(err) => {
@@ -122,7 +119,7 @@ pub fn update_task(
         &runtime.logger,
     ) {
         Ok(Some(task)) => {
-            broadcast_task_updated(&runtime, &task);
+            enqueue_task_broadcast(&runtime, &task);
             Ok(serde_json::json!({ "task": task }))
         }
         Ok(None) => Ok(serde_json::json!({ "task": null })),
@@ -142,7 +139,7 @@ pub fn delete_task(
 ) -> Result<serde_json::Value, String> {
     match db::delete_task(&runtime.db, &id, &runtime.logger) {
         Ok(Some(task)) => {
-            broadcast_task_deleted(&runtime, &task);
+            enqueue_task_broadcast(&runtime, &task);
             Ok(serde_json::json!({ "success": true }))
         }
         Ok(None) => Ok(serde_json::json!({ "success": false })),

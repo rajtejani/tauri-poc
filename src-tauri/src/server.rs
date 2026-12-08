@@ -1,6 +1,7 @@
 use crate::db::{self, DbHandle};
 use crate::logger::Logger;
 use crate::models::*;
+use crate::outbox;
 use axum::{
     extract::{Query, State},
     routing::get,
@@ -16,6 +17,7 @@ use socketioxide::{
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter};
+use tokio::sync::Notify;
 use tower_http::cors::{Any, CorsLayer};
 use uuid::Uuid;
 
@@ -26,6 +28,7 @@ pub struct ServerRuntime {
     pub app: AppHandle,
     pub io: SocketIo,
     pub status: Arc<Mutex<ServerFlags>>,
+    pub outbox_notify: Arc<Notify>,
 }
 
 #[derive(Default)]
@@ -60,22 +63,11 @@ pub fn notify_task_updated(app: &AppHandle, task: &Task) {
     notify_status_changed(app);
 }
 
-pub fn broadcast_task_created(runtime: &ServerRuntime, task: &Task) {
-    let _ = runtime.io.emit("task:created", task);
-    let _ = db::mark_task_synced(&runtime.db, &task.id);
+/// Desktop CRUD already enqueued the outbox row in the same SQLite transaction.
+/// Wake the worker and refresh the UI — do not fire-and-forget emit here.
+pub fn enqueue_task_broadcast(runtime: &ServerRuntime, task: &Task) {
     notify_task_updated(&runtime.app, task);
-}
-
-pub fn broadcast_task_updated(runtime: &ServerRuntime, task: &Task) {
-    let _ = runtime.io.emit("task:updated", task);
-    let _ = db::mark_task_synced(&runtime.db, &task.id);
-    notify_task_updated(&runtime.app, task);
-}
-
-pub fn broadcast_task_deleted(runtime: &ServerRuntime, task: &Task) {
-    let _ = runtime.io.emit("task:deleted", task);
-    let _ = db::mark_task_synced(&runtime.db, &task.id);
-    notify_task_updated(&runtime.app, task);
+    outbox::wake(&runtime.outbox_notify);
 }
 
 fn broadcast_device_list(runtime: &ServerRuntime) {
@@ -88,38 +80,30 @@ fn broadcast_device_list(runtime: &ServerRuntime) {
 
 fn apply_mutation(
     runtime: &ServerRuntime,
-    socket: &SocketRef,
+    _socket: &SocketRef,
     payload: TaskMutationPayload,
     broadcast_event: &str,
     ack: AckSender,
 ) {
-    match db::upsert_task_from_remote(&runtime.db, payload.task.clone(), &runtime.logger) {
-        Ok(result) => {
-            let response = MutationAck {
-                operation_id: payload.operation_id,
-                success: true,
-                conflict: if result.conflict { Some(true) } else { None },
-                resolved_task: if result.conflict {
-                    Some(result.task.clone())
-                } else {
-                    None
-                },
-                error: None,
-            };
+    match db::apply_remote_mutation(&runtime.db, &payload, broadcast_event, &runtime.logger) {
+        Ok(response) => {
+            let applied_cleanly = response.success && response.conflict != Some(true);
             let _ = ack.send(&response);
-            if result.applied {
-                let event = broadcast_event.to_string();
-                let _ = socket.broadcast().emit(event, &result.task);
+            if applied_cleanly {
+                // Applied cleanly — outbox row was enqueued; wake worker for fanout.
+                notify_task_updated(&runtime.app, &payload.task);
+                outbox::wake(&runtime.outbox_notify);
                 runtime.logger.success(
                     format!("Task mutation applied ({broadcast_event})"),
-                    Some(serde_json::json!({ "id": result.task.id })),
+                    Some(serde_json::json!({
+                        "id": payload.task.id,
+                        "operationId": payload.operation_id,
+                    })),
                 );
-                notify_task_updated(&runtime.app, &result.task);
-            } else if result.conflict {
-                runtime.logger.info(
-                    "Task mutation conflict — host version kept",
-                    Some(serde_json::json!({ "id": payload.task.id })),
-                );
+            } else if response.conflict == Some(true) {
+                if let Some(ref task) = response.resolved_task {
+                    notify_task_updated(&runtime.app, task);
+                }
             }
         }
         Err(err) => {
@@ -455,6 +439,8 @@ fn register_device(
             let _ = socket.emit("device:connected", serde_json::json!({ "device": device }));
             broadcast_device_list(runtime);
             notify_status_changed(&runtime.app);
+            // Drain any hub-originated ops that waited while no clients were online.
+            outbox::wake(&runtime.outbox_notify);
         }
         Err(err) => {
             runtime.logger.error(

@@ -5,6 +5,7 @@ pub const DESKTOP_DEVICE_ID: &str = "desktop-hub";
 pub const PORT: u16 = 4000;
 pub const UI_TASK_PAGE_SIZE: i64 = 100;
 pub const SYNC_TASK_PAGE_SIZE: i64 = 500;
+pub const OUTBOX_MAX_ATTEMPTS: i64 = 20;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -155,10 +156,27 @@ pub struct SyncResponsePayload {
 }
 
 #[derive(Debug, Clone)]
+#[allow(dead_code)]
 pub struct UpsertResult {
     pub task: Task,
     pub applied: bool,
     pub conflict: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncOutboxItem {
+    pub id: String,
+    pub operation_id: String,
+    pub event: String,
+    pub entity_id: String,
+    pub payload: String,
+    pub status: String,
+    pub attempts: i64,
+    pub created_at: String,
+    pub last_attempt_at: Option<String>,
+    pub last_error: Option<String>,
+    pub next_attempt_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
